@@ -1,121 +1,130 @@
-# CopperRHEL7
+# CopperAlma10
 
 ## Purpose
-The Copper image is intended to convert a vendor-provided ISO disk into
-an AWS AMI file on an air-gapped environment. It's meant to be as bare-bones 
-as possible. The absolute minimum of packages is installed in the Copper image
-to save time and resources on bare metal. However, it requires the full 
-everything-DVD iso since certain packages aren't available during the air-gapped
-build.
+The Copper image converts a vendor-provided AlmaLinux ISO into a Proxmox
+template for booting guests. It's meant to be as bare-bones as possible:
+the absolute minimum of packages is installed in the Copper image to save
+time and resources on bare metal. However, it requires the full DVD ISO
+since certain packages may not be available during an air-gapped build.
+
+## Prerequisites
+
+* **Packer** >= 1.8 with the `proxmox` builder plugin (`packer init`
+  installs it from the template).
+* **mkisofs** (`genisoimage` / `xorriso` package) to build the kickstart CDROM.
+* **OpenSSL** for password hash generation (`openssl passwd -6`).
+* A Proxmox VE 8.x host with an API token that can create VMs and upload
+  ISOs to the `local` storage on node `ugli`.
+* The **AlmaLinux 10.3 DVD ISO** on the NFS share
+  `192.168.137.3:/volume1/ProxmoxISOs`.
+
+Pinned ISO checksum (AlmaLinux 10.3 x86_64 DVD):
+
+```
+f74ae9c4a8e7e3e70147534856ea276f71649d16c70b7d3ec80d0905a7b93982
+```
+
+This is baked into `packer/proxmox.pkr.hcl` as `iso_checksum`. Packer
+refuses to boot the ISO if it doesn't match, so if the template ever
+rejects the ISO, verify the share contents before re-pinning.
+
+## NFS mount requirement
+
+The Packer proxmox builder cannot fetch directly from an NFS share, so the
+build host must mount the share locally:
+
+```shell
+mount -t nfs 192.168.137.3:/volume1/ProxmoxISOs /mnt
+```
+
+The template defaults `iso_url` to `file:///mnt/AlmaLinux-10.3-x86_64-dvd.iso`.
+Set the `ISO_URL` environment variable to override it (e.g. a different
+path or an https mirror) without editing the template.
 
 ## Build Instructions
 ```shell
 cd packer
+export PACKER_USERNAME="user@pve!tokenid"
 export PACKER_TOKEN="yourpackertoken"
 ./build.sh
 ```
 
-Wait for the build to finish
+`build.sh` generates a random password, hashes it, injects the hash into
+the kickstart file, builds the kickstart CDROM, runs Packer, and restores
+the placeholder — including on failure (a `trap` guarantees cleanup).
+A successful build leaves a new template named
+`copper-almalinux10-<epoch>` in Proxmox.
 
-## Tools required
-### Packer
-
-Packer is a tool for launching an ISO image and converting it to a number of virtual machines, in our case AWS AMI and eventually Azure or Google Compute.
-
-Packer requires a few mandatory files, namely template.json and ks.cfg.
-
-The template.json file describes the input and output formats (ISO and AWS AMI respectively) and provides some configuration settings (AWS_ACCESS_ID, admin user, admin password), whereas the ks.cfg is an anaconda kickstart file that provides the answers for performing an install (software packages to install, drivers to skip, disk partitions, SeLinux configuration).
-
-The ks.cfg file has the minimum required packages to create a usable AMI on AWS from an Everything-DVD ISO file and it should be kept that way. Any additional packages installed at this stage are just consuming resources on expensive bare metal and really should be saved for the Gold Image build performed with Ansible (described later).
-
-Gothchas for Packer include keeping up with the DHS certificate bundles, and the inability to download from redhat.com while on the VPN. The download is solved by keeping a copy of the latest ISO on the GovCloud S3 buckets.
-
-### Prerequisites
-
-You must have **Git**, **Packer**, **OpenSSL**, and **VirtualBox** installed, have an AWS_ACCESS_ID and AWS_SECRET_KEY and AWS_DEFAULT_REGION, and have a copy of packer.exe in your path. You must clone the Copper (Gray) image repo for the image you wish to build.
-
-**Git** can be downloaded from https://git-scm.com/downloads. As of this writing, the current version is 2.34.0. To install Git, open the downloaded file and follow the prompts. The defaults are fine for most users.
-
-**Packer** can be downloaded from https://www.packer.io/downloads. You probably want the 64-bit version. As of this writing, the current version is 1.7.8.  To install packer, unzip the file and copy the packer.exe binary to somewhere in your path.
-
-**OpenSSL** for Windows can be downloaded from https://slproweb.com/products/Win32OpenSSL.html.
-
-**VirtualBox** can be downloaded from https://www.virtualbox.org/wiki/Downloads. As of this writing the current version is 6.1.28-147628. To install VirtualBox, open the downloaded file and follow the prompts. The defaults are fine for most users.
-
-You'll probably have to reboot after installing VirtualBox.
-
-Until IDG is hosting the rhel-7.9-dvd ISO file, you'll want to download the ISO directly from RedHat. You can download it from https://access.cdn.redhat.com/content/origin/files/sha256/19/19d653ce2f04f202e79773a0cbeda82070e7527557e814ebbce658773fbe8191/rhel-server-7.9-x86_64-dvd.iso. It's 4.2GB, so start downloading it now.
+### Jenkins
+The `Jenkinsfile` runs the same build inside the `voight/packer-terraform:1.1`
+container on the Kubernetes agent. It expects a `proxmox_token`
+username/password credential whose username is the `user@pve!tokenid` form
+and whose password is the token secret. The PVE API token is passed to
+curl through the shell environment, not through Groovy strings.
 
 ## What happens at each stage of the build
 
 #### build.sh
 1. Generate a random password
-2. SHA512 Hash the random password
-3. Inject the SHA512 hash into the kickstart file
-4. Use Packer to build the image with the template
-5. Replace the SHA512 hash with dummy text in the kickstart file
+2. SHA512 hash the password with `openssl passwd -6`
+3. Inject the SHA512 hash into `http/ks.cfg` (restored on exit via trap)
+4. `mkisofs` the `http/` directory into a kickstart CDROM
+5. Run Packer with the template
+6. Remove the local kickstart CDROM
 
-#### Packer template.json
-1. Establish variables
+#### packer/proxmox.pkr.hcl
+1. Establish variables (ISO URL/checksum, kickstart ISO name/checksum,
+   template name, node, storage)
 2. Establish builder
-    1. proxmox
-    3. Resources
-    4. Boot command
-    5. Shutdown command
-    6. Result format
-    7. CPUs
-    8. Firmware
+    1. proxmox builder against `https://192.168.137.7:8006`
+    2. Resources: 8 GB RAM, 2 cores, 48 GB disk, q35 machine, OVMF BIOS
+    3. Boot command sends keys to the anaconda installer with
+       `text ks=cdrom:` to consume the kickstart
+    4. Attaches the kickstart CDROM on sata0
 3. Establish provisioners
-    1. sudoers - defines who is allowed to sudo
-    2. cloud.cfg - Establishes data for cloud-init
-    5. ansible.sh 
-       1. Store DNA
-       2. Copy files to appropriate locations
-       3. Restart Network Manager
-       4. Copy certificate bundles
-       5. Install certificates
-       7. Install PIP3
-       8. Enable SeLinux PIP
-       9. Install Ansible
-    6. init.yaml
-       1. Enable dracut FIPS
-       2. Change SKEL permissions
-       3. yum update
-    7. cleanup.sh - Remove unnecessary files and shrink filesystem
+    1. sudoers — defines who is allowed to sudo
+    2. cloud.cfg — establishes data for cloud-init
+    3. voight-ca.pem — internal CA bundle
+    4. ansible.sh — store DNA, copy files, install ansible
+    5. init.yaml — dracut rebuild, SKEL permissions, package updates
+    6. cleanup.sh — remove unnecessary files and shrink filesystems
 
-
-#### ks.cfg (Kickstart)
+#### http/ks.cfg (Kickstart)
 1. Install from CDROM
 2. Define locale to en_US.UTF-8
 3. Declare US keyboard
 4. Declare boot networking
 5. Lock root account
-6. Enable centos user
+6. Enable the `copper` user (wheel group)
 7. Enable firewalld
-8. Define password encryption standard
-9. Enforce SeLinux
-10. Declare timeout for bootloader
-11. Format virtual disk
-12. Remove partitions
-13. Declare partitions (STIG)
-14. Agree to EULA
-15. Enable SSH and NetworkManager
-16. Reboot
+8. Enforce SELinux
+9. Declare timeout for bootloader
+10. Format virtual disk / declare partitions (STIG layout)
+11. Enable SSH
+12. Reboot
 
 ### Packages installed
 * @Core
-* OpenSSH clients
 * OpenSCAP scanner
-* Python3
 * OpenSCAP default security guides
-* Sudo
-* Vim
-* Curl
-* Dracut-FIPS
+* Dracut-FIPS (verify availability on EL10 — see below)
 * AIDE
-* Pam & Pam PKCS11
+* PAM PKCS11 (verify availability on EL10 — see below)
 * NetworkManager and dependencies
-* Subscription manager
 * Wget
 * Unzip
-* Cloud-init and dependencies
+* Cloud-init and dependencies (installed in %post)
+* Python3-pip (installed in %post)
+* qemu-guest-agent (installed in %post)
+
+## Known EL9/EL10 kickstart changes
+* `GeoIP` was removed from EL9+ repositories — it is commented out in
+  `ks.cfg`.
+* `authconfig` and `services --enabled=` kickstart commands are deprecated
+  in EL9+; both are commented out. NetworkManager and sshd are enabled by
+  default, and authselect (the default) already uses shadow passwords with
+  sha512.
+* `dracut-fips` and `pam_pkcs11` are still requested — confirm they exist
+  for AlmaLinux 10 before the first build; if not, drop them from the
+  `%packages` section. Note that `dracut -f` alone does **not** enable FIPS;
+  that requires the `fips=1` kernel argument or `fips-mode-setup --enable`.

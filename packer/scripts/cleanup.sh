@@ -4,7 +4,7 @@ set -e
 
 # Cleanup network devices
 echo "Cleaning up network devices"
-sudo rm -f /etc/edev/rules.d/70-persistent-net.rules
+sudo rm -f /etc/udev/rules.d/70-persistent-net.rules
 sudo find /var/lib/dhclient -type f -exec rm -f '{}' +
 
 # Remove hostname
